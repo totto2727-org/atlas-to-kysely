@@ -1,0 +1,210 @@
+// Formal specification of Atlas SQLite schema-to-Kysely TypeScript type mapping.
+// Mirrors mapper.go and generator.go 1-to-1:
+// - schemaTypeToBase + sqliteAffinityFallback map Atlas schema.Type to base TypeScript types
+// - isGenerated detects default values and sqlite.AutoIncrement
+// - innerType applies nullability (T | null) before Generated<...> wrapping
+// - GenerateKysely emits `import type { Generated } from "kysely";` iff any column is generated
+
+@requirement("REQ-A2K-000", "Atlas SQLite schema type to Kysely TypeScript type mapping, nullability, generated wrapping, and import emission")
+spec SchemaTypeMapping {
+  enum Phase {
+    Idle, Mapped
+  }
+
+  enum AtlasTypeKind {
+    ATNil,
+    ATNumeric,
+    ATStringLike,
+    ATBinary,
+    ATBool,
+    ATEnumEmpty,
+    ATEnumNonEmpty,
+    ATUnsupportedIntRealNum,
+    ATUnsupportedTextDateJsonOther,
+    ATUnsupportedBlobEmpty,
+    ATUnsupportedBool,
+    ATOtherUnknown
+  }
+
+  enum TsBaseType {
+    TsNumber,
+    TsString,
+    TsUint8Array,
+    TsBoolean,
+    TsEnumLiteralUnion,
+    TsUnknown
+  }
+
+  enum TsWrapper {
+    WrapPlain,
+    WrapNullable,
+    WrapGenerated,
+    WrapGeneratedNullable
+  }
+
+  state {
+    phase: Phase,
+    atlas_type: AtlasTypeKind,
+    col_null: Bool,
+    col_has_default: Bool,
+    col_auto_increment: Bool,
+    ts_base: TsBaseType,
+    ts_wrapper: TsWrapper,
+    is_generated: Bool,
+    any_generated_in_schema: Bool,
+    emits_generated_import: Bool
+  }
+
+  init {
+    phase = Idle
+    atlas_type = ATNumeric
+    col_null = false
+    col_has_default = false
+    col_auto_increment = false
+    ts_base = TsNumber
+    ts_wrapper = WrapPlain
+    is_generated = false
+    any_generated_in_schema = false
+    emits_generated_import = false
+  }
+
+  @requirement("REQ-A2K-001", "Map an Atlas column (type, nullability, default, auto_increment) to its Kysely TypeScript type and update Generated import requirement")
+  action map_column(
+  t: AtlasTypeKind,
+  nullable: Bool,
+  has_default: Bool,
+  auto_inc: Bool
+  ) {
+    requires phase == Idle
+    phase = Mapped
+    atlas_type = t
+    col_null = nullable
+    col_has_default = has_default
+    col_auto_increment = auto_inc
+
+    if t == ATNumeric or t == ATUnsupportedIntRealNum {
+      ts_base = TsNumber
+    }
+
+    else {
+      if t == ATStringLike or t == ATEnumEmpty or t == ATUnsupportedTextDateJsonOther {
+        ts_base = TsString
+      }
+
+      else {
+        if t == ATBinary or t == ATUnsupportedBlobEmpty {
+          ts_base = TsUint8Array
+        }
+
+        else {
+          if t == ATBool or t == ATUnsupportedBool {
+            ts_base = TsBoolean
+          }
+
+          else {
+            if t == ATEnumNonEmpty {
+              ts_base = TsEnumLiteralUnion
+            }
+
+            else {
+              ts_base = TsUnknown
+            }
+          }
+        }
+      }
+    }
+
+    if has_default or auto_inc {
+      is_generated = true
+      any_generated_in_schema = true
+      emits_generated_import = true
+      if nullable {
+        ts_wrapper = WrapGeneratedNullable
+      }
+
+      else {
+        ts_wrapper = WrapGenerated
+      }
+    }
+
+    else {
+      is_generated = false
+      if nullable {
+        ts_wrapper = WrapNullable
+      }
+
+      else {
+        ts_wrapper = WrapPlain
+      }
+    }
+
+    ensures phase == Mapped
+  }
+
+  @requirement("REQ-A2K-002", "Proceed to map the next column in the same schema")
+  action next_column() {
+    requires phase == Mapped
+    phase = Idle
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-A2K-003", "Reset schema state for a new generation run")
+  action reset_schema() {
+    requires phase == Mapped
+    phase = Idle
+    any_generated_in_schema = false
+    emits_generated_import = false
+    ensures phase == Idle
+    ensures not emits_generated_import
+  }
+
+  @requirement("REQ-A2K-INV-001", "Generated<T> is applied iff the column has a default value or auto_increment, and always wraps outside T | null")
+  invariant GeneratedWrappingOrder {
+    phase == Mapped =>(
+    (is_generated ==(col_has_default or col_auto_increment)) and
+    ((is_generated and col_null) => ts_wrapper == WrapGeneratedNullable) and
+    ((is_generated and not col_null) => ts_wrapper == WrapGenerated) and
+    ((not is_generated and col_null) => ts_wrapper == WrapNullable) and
+    ((not is_generated and not col_null) => ts_wrapper == WrapPlain)
+    )
+  }
+
+  @requirement("REQ-A2K-INV-002", "Empty enums fall back to string; non-empty enums produce string literal unions")
+  invariant EnumMappingRule {
+    phase == Mapped =>(
+    (atlas_type == ATEnumEmpty => ts_base == TsString) and
+    (atlas_type == ATEnumNonEmpty => ts_base == TsEnumLiteralUnion)
+    )
+  }
+
+  @requirement("REQ-A2K-INV-003", "Nil and unrecognized non-SQLite Atlas types map to unknown, whereas SQLite unsupported types use SQLite affinity fallback")
+  invariant UnknownVsAffinityFallback {
+    phase == Mapped =>(
+    ((atlas_type == ATNil or atlas_type == ATOtherUnknown) => ts_base == TsUnknown) and
+    (atlas_type == ATUnsupportedIntRealNum => ts_base == TsNumber) and
+    (atlas_type == ATUnsupportedBlobEmpty => ts_base == TsUint8Array) and
+    (atlas_type == ATUnsupportedBool => ts_base == TsBoolean) and
+    (atlas_type == ATUnsupportedTextDateJsonOther => ts_base == TsString)
+    )
+  }
+
+  @requirement("REQ-A2K-INV-004", "Generated import from kysely is emitted iff at least one column in the schema is generated")
+  invariant GeneratedImportConsistency {
+    emits_generated_import == any_generated_in_schema
+  }
+
+  @requirement("REQ-A2K-001", "Nullable column with default produces Generated<T | null> and emits kysely import")
+  reachable ReachGeneratedNullable {
+    phase == Mapped and ts_wrapper == WrapGeneratedNullable and emits_generated_import
+  }
+
+  @requirement("REQ-A2K-001", "Non-empty enum column maps to string literal union")
+  reachable ReachEnumUnion {
+    phase == Mapped and ts_base == TsEnumLiteralUnion and ts_wrapper == WrapPlain
+  }
+
+  @requirement("REQ-A2K-001", "Non-generated schema column maps without emitting Generated import")
+  reachable ReachNoGeneratedImport {
+    phase == Mapped and not emits_generated_import and ts_wrapper == WrapNullable
+  }
+}
